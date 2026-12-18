@@ -4,11 +4,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::collections::HashMap;
-use std::io::{stdin, stdout, Write};
+use std::io::{stdin, stdout, IsTerminal, Write};
+use std::time::Duration;
 
-use clap::{ArgMatches, Parser, FromArgMatches};
+use clap::{ArgMatches, FromArgMatches, Parser};
+use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
+use tokio::join;
 
 use crate as deploy;
+use crate::command;
 
 use self::deploy::{DeployFlake, ParseFlakeError};
 use futures_util::stream::{StreamExt, TryStreamExt};
@@ -18,10 +22,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use thiserror::Error;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 
 /// Simple Rust rewrite of a simple Nix Flake deployment tool
 #[derive(Parser, Debug, Clone)]
-#[command(version = "1.0", author = "Serokell <https://serokell.io/>")]
+#[command(version, author = "Serokell <https://serokell.io/>")]
 pub struct Opts {
     /// The flake to deploy
     #[arg(group = "deploy")]
@@ -49,6 +54,22 @@ pub struct Opts {
     /// Directory to print logs to (including the background activation process)
     #[arg(long)]
     log_dir: Option<String>,
+    /// Disable the progress bars shown for concurrent builds (multiple remote
+    /// hosts) on a terminal, letting nix write its output directly — e.g. to
+    /// pipe deploy into nix-output-monitor or capture clean CI logs.
+    #[arg(long)]
+    no_progress: bool,
+    /// Disable prefixing lines coming from the remote server with a marker
+    /// (📠, or `[remote]` with --no-emoji).
+    /// Use this if a script or another tool parses deploy's output and the
+    /// prefix would interfere with it.
+    #[arg(long)]
+    no_demarcate_output: bool,
+    /// Disable emoji in log output, progress bars, and the remote output prefix.
+    /// The target's `activate-rs` must be from a deploy-rs version that knows
+    /// this flag.
+    #[arg(long)]
+    no_emoji: bool,
 
     /// Keep the build outputs of each built profile
     #[arg(short, long)]
@@ -74,6 +95,9 @@ pub struct Opts {
     /// Override the SSH options used
     #[arg(long, allow_hyphen_values = true)]
     ssh_opts: Option<String>,
+    /// Filter profiles by group (merged from profile/node/deploy)
+    #[arg(long, num_args = 1..)]
+    groups: Option<Vec<String>>,
     /// Override if the connecting to the target node should be considered fast
     #[arg(long)]
     fast_connection: Option<bool>,
@@ -96,11 +120,14 @@ pub struct Opts {
     #[arg(long)]
     temp_path: Option<PathBuf>,
     /// Show what will be activated on the machines
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["test", "boot"])]
     dry_activate: bool,
     /// Don't activate, but update the boot loader to boot into the new profile
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["test", "dry_activate"])]
     boot: bool,
+    /// Activate the configuration, but don't update the boot loader
+    #[arg(long, conflicts_with_all = ["boot", "dry_activate"])]
+    test: bool,
     /// Revoke all previously succeeded deploys when deploying multiple profiles
     #[arg(long)]
     rollback_succeeded: Option<bool>,
@@ -129,11 +156,18 @@ async fn test_flake_support() -> Result<bool, std::io::Error> {
 }
 
 #[derive(Error, Debug)]
+pub enum NixCheckError {}
+
+impl command::HasCommandError for NixCheckError {
+    fn title() -> String {
+        "Nix checking".to_string()
+    }
+}
+
+#[derive(Error, Debug)]
 pub enum CheckDeploymentError {
-    #[error("Failed to execute Nix checking command: {0}")]
-    NixCheck(#[from] std::io::Error),
-    #[error("Nix checking command resulted in a bad exit code: {0:?}")]
-    NixCheckExit(Option<i32>),
+    #[error("{0}")]
+    NixCheck(#[from] command::CommandError<NixCheckError>),
 }
 
 async fn check_deployment(
@@ -158,24 +192,27 @@ async fn check_deployment(
 
     check_command.args(extra_build_args);
 
-    let check_status = check_command.status().await?;
-
-    match check_status.code() {
-        Some(0) => (),
-        a => return Err(CheckDeploymentError::NixCheckExit(a)),
-    };
+    command::Command::new(check_command)
+        .status()
+        .await
+        .map_err(CheckDeploymentError::NixCheck)?;
 
     Ok(())
 }
 
 #[derive(Error, Debug)]
+pub enum NixEvalError {}
+
+impl command::HasCommandError for NixEvalError {
+    fn title() -> String {
+        "Nix eval".to_string()
+    }
+}
+
+#[derive(Error, Debug)]
 pub enum GetDeploymentDataError {
-    #[error("Failed to execute nix eval command: {0}")]
-    NixEval(std::io::Error),
-    #[error("Failed to read output from evaluation: {0}")]
-    NixEvalOut(std::io::Error),
-    #[error("Evaluation resulted in a bad exit code: {0:?}")]
-    NixEvalExit(Option<i32>),
+    #[error("{0}")]
+    NixEval(#[from] command::CommandError<NixEvalError>),
     #[error("Error converting evaluation output to utf8: {0}")]
     DecodeUtf8(#[from] std::string::FromUtf8Error),
     #[error("Error decoding the JSON from evaluation: {0}")]
@@ -194,14 +231,22 @@ async fn get_deployment_data(
 
     info!("Evaluating flake in {}", flake.repo);
 
-    let mut c = if supports_flakes {
+    let mut eval_command = if supports_flakes {
         Command::new("nix")
     } else {
         Command::new("nix-instantiate")
     };
 
+    // Auto-extracts `drvPath` for profiles whose `path` is a derivation, so the
+    // binary can resolve content-addressed and floating-output derivations
+    // whose eval-time `outPath` is a placeholder. The Nix file is a
+    // self-contained function from `deploy` to `deploy`; see
+    // `nix/transform-deploy.nix`.
+    let patch_deploy = include_str!("../nix/transform-deploy.nix");
+
     if supports_flakes {
-        c.arg("eval")
+        eval_command
+            .arg("eval")
             .arg("--json")
             .arg(format!("{}#deploy", flake.repo))
             // We use --apply instead of --expr so that we don't have to deal with builtins.getFlake
@@ -209,10 +254,11 @@ async fn get_deployment_data(
         match (&flake.node, &flake.profile) {
             (Some(node), Some(profile)) => {
                 // Ignore all nodes and all profiles but the one we're evaluating
-                c.arg(format!(
+                eval_command.arg(format!(
                     r#"
                       deploy:
-                      (deploy // {{
+                      let patchDeploy = ({2}); in
+                      patchDeploy (deploy // {{
                         nodes = {{
                           "{0}" = deploy.nodes."{0}" // {{
                             profiles = {{
@@ -222,55 +268,63 @@ async fn get_deployment_data(
                         }};
                       }})
                      "#,
-                    node, profile
+                    node, profile, patch_deploy
                 ))
             }
             (Some(node), None) => {
                 // Ignore all nodes but the one we're evaluating
-                c.arg(format!(
+                eval_command.arg(format!(
                     r#"
                       deploy:
-                      (deploy // {{
+                      let patchDeploy = ({1}); in
+                      patchDeploy (deploy // {{
                         nodes = {{
-                          inherit (deploy.nodes) "{}";
+                          inherit (deploy.nodes) "{0}";
                         }};
                       }})
                     "#,
-                    node
+                    node, patch_deploy
                 ))
             }
             (None, None) => {
                 // We need to evaluate all profiles of all nodes anyway, so just do it strictly
-                c.arg("deploy: deploy")
+                eval_command.arg(format!("deploy: ({}) deploy", patch_deploy))
             }
             (None, Some(_)) => return Err(GetDeploymentDataError::ProfileNoNode),
         }
     } else {
-        c
+        eval_command
             .arg("--strict")
             .arg("--read-write-mode")
             .arg("--json")
             .arg("--eval")
             .arg("-E")
-            .arg(format!("let r = import {}/.; in if builtins.isFunction r then (r {{}}).deploy else r.deploy", flake.repo))
+            .arg(format!(
+                "({1}) (let r = import {0}/.; in if builtins.isFunction r then (r {{}}).deploy else r.deploy)",
+                flake.repo, patch_deploy
+            ))
     };
 
-    c.args(extra_build_args);
+    eval_command.args(extra_build_args).stdout(Stdio::piped());
 
-    let build_child = c
+    let build_child = eval_command
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(GetDeploymentDataError::NixEval)?;
+        .map_err(|err| GetDeploymentDataError::NixEval(command::CommandError::RunError(err)))?;
 
     let build_output = build_child
         .wait_with_output()
         .await
-        .map_err(GetDeploymentDataError::NixEvalOut)?;
+        .map_err(|err| GetDeploymentDataError::NixEval(command::CommandError::RunError(err)))?;
 
     match build_output.status.code() {
         Some(0) => (),
-        a => return Err(GetDeploymentDataError::NixEvalExit(a)),
-    };
+        _exit_code => {
+            return Err(GetDeploymentDataError::NixEval(
+                command::CommandError::Exit(build_output, format!("{:?}", eval_command)),
+            ))
+        }
+    }
 
     let data_json = String::from_utf8(build_output.stdout)?;
 
@@ -281,7 +335,7 @@ async fn get_deployment_data(
 #[derive(Serialize)]
 struct PromptPart<'a> {
     user: &'a str,
-    ssh_user: &'a str,
+    ssh_user: &'a Option<String>,
     path: &'a str,
     hostname: &'a str,
     ssh_opts: &'a [String],
@@ -297,15 +351,23 @@ fn print_deployment(
     let mut part_map: HashMap<String, HashMap<String, PromptPart>> = HashMap::new();
 
     for (_, data, defs) in parts {
+        let settings = &data.profile.profile_settings;
+        // Pre-build, a floating-output profile's `path` is just an opaque
+        // placeholder. Show the `.drv` instead so the preview is meaningful.
+        let displayed_path: &str = if settings.path.starts_with("/nix/store/") {
+            &settings.path
+        } else {
+            settings.drv_path.as_deref().unwrap_or(&settings.path)
+        };
         part_map
             .entry(data.node_name.to_string())
-            .or_insert_with(HashMap::new)
+            .or_default()
             .insert(
                 data.profile_name.to_string(),
                 PromptPart {
                     user: &defs.profile_user,
                     ssh_user: &defs.ssh_user,
-                    path: &data.profile.profile_settings.path,
+                    path: displayed_path,
                     hostname: &data.node.node_settings.hostname,
                     ssh_opts: &data.merged_settings.ssh_opts,
                 },
@@ -353,7 +415,9 @@ fn prompt_deployment(
 
     if !yn::yes(&s) {
         if yn::is_somewhat_yes(&s) {
-            info!("Sounds like you might want to continue, to be more clear please just say \"yes\". Do you want to deploy these profiles?");
+            info!(
+                "Sounds like you might want to continue, to be more clear please just say \"yes\". Do you want to deploy these profiles?"
+            );
             print!("> ");
 
             stdout()
@@ -384,12 +448,12 @@ fn prompt_deployment(
 
 #[derive(Error, Debug)]
 pub enum RunDeployError {
-    #[error("Failed to deploy profile to node {0}: {1}")]
-    DeployProfile(String, deploy::deploy::DeployProfileError),
-    #[error("Failed to build profile on node {0}: {0}")]
-    BuildProfile(String,  deploy::push::PushProfileError),
-    #[error("Failed to push profile to node {0}: {0}")]
-    PushProfile(String,  deploy::push::PushProfileError),
+    #[error("Failed to deploy profile {0} to node {1}: {2}")]
+    DeployProfile(String, String, deploy::deploy::DeployProfileError),
+    #[error("Failed to build profile {0} on node {1}: {2}")]
+    BuildProfile(String, String, deploy::push::PushProfileError),
+    #[error("Failed to push profile {0} to node {1}: {2}")]
+    PushProfile(String, String, deploy::push::PushProfileError),
     #[error("No profile named `{0}` was found")]
     ProfileNotFound(String),
     #[error("No node named `{0}` was found")]
@@ -402,19 +466,32 @@ pub enum RunDeployError {
     TomlFormat(#[from] toml::ser::Error),
     #[error("{0}")]
     PromptDeployment(#[from] PromptDeploymentError),
-    #[error("Failed to revoke profile for node {0}: {1}")]
-    RevokeProfile(String, deploy::deploy::RevokeProfileError),
+    #[error("Failed to revoke profile {0} for node {1}: {2}")]
+    RevokeProfile(String, String, deploy::deploy::RevokeProfileError),
     #[error("Deployment to node {0} failed, rolled back to previous generation")]
-    Rollback(String)
+    Rollback(String),
 }
 
 type ToDeploy<'a> = Vec<(
     &'a deploy::DeployFlake<'a>,
-    &'a deploy::data::Data,
+    deploy::data::Data,
     (&'a str, &'a deploy::data::Node),
     (&'a str, &'a deploy::data::Profile),
 )>;
 
+// (node_name, profile_name, closure) for a profile that finished building.
+type BuiltProfile = (String, String, String);
+// Per-host build results from the async remote-build pipeline: one Vec of
+// BuiltProfile per host (built in order), or an error if that host's build failed.
+type RemoteBuildResults = Vec<Result<Vec<BuiltProfile>, RunDeployError>>;
+// Per-profile build+push results from the async local-build pipeline.
+type LocalBuildResults = Vec<Result<BuiltProfile, RunDeployError>>;
+
+fn separator(_state: &ProgressState, w: &mut dyn std::fmt::Write) {
+    let _ = write!(w, "│");
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_deploy(
     deploy_flakes: Vec<deploy::DeployFlake<'_>>,
     data: Vec<deploy::data::Data>,
@@ -428,8 +505,13 @@ async fn run_deploy(
     debug_logs: bool,
     dry_activate: bool,
     boot: bool,
+    test: bool,
     log_dir: &Option<String>,
     rollback_succeeded: bool,
+    no_progress: bool,
+    demarcate_output: bool,
+    mp: MultiProgress,
+    output_options: deploy::OutputOptions,
 ) -> Result<(), RunDeployError> {
     let to_deploy: ToDeploy = deploy_flakes
         .iter()
@@ -448,7 +530,7 @@ async fn run_deploy(
 
                     vec![(
                         deploy_flake,
-                        data,
+                        data.clone(),
                         (node_name.as_str(), node),
                         (profile_name.as_str(), profile),
                     )]
@@ -470,7 +552,7 @@ async fn run_deploy(
                         let profile = match node.node_settings.profiles.get(profile_name) {
                             Some(x) => x,
                             None => {
-                                return Err(RunDeployError::ProfileNotFound(profile_name.clone()))
+                                return Err(RunDeployError::ProfileNotFound(profile_name.clone()));
                             }
                         };
 
@@ -481,7 +563,7 @@ async fn run_deploy(
 
                     profiles_list
                         .into_iter()
-                        .map(|x| (deploy_flake, data, (node_name.as_str(), node), x))
+                        .map(|x| (deploy_flake, data.clone(), (node_name.as_str(), node), x))
                         .collect()
                 }
                 (None, None) => {
@@ -501,7 +583,7 @@ async fn run_deploy(
                                 None => {
                                     return Err(RunDeployError::ProfileNotFound(
                                         profile_name.clone(),
-                                    ))
+                                    ));
                                 }
                             };
 
@@ -512,7 +594,7 @@ async fn run_deploy(
 
                         let ll: ToDeploy = profiles_list
                             .into_iter()
-                            .map(|x| (deploy_flake, data, (node_name.as_str(), node), x))
+                            .map(|x| (deploy_flake, data.clone(), (node_name.as_str(), node), x))
                             .collect();
 
                         l.extend(ll);
@@ -539,21 +621,40 @@ async fn run_deploy(
         let deploy_data = deploy::make_deploy_data(
             &data.generic_settings,
             node,
-            node_name,
+            node_name.to_string(),
             profile,
-            profile_name,
+            profile_name.to_string(),
             cmd_overrides,
             debug_logs,
-            log_dir.as_deref(),
+            log_dir.clone(),
         );
+
+        if let Some(ref groups) = cmd_overrides.groups {
+            if !deploy_data
+                .merged_settings
+                .groups
+                .iter()
+                .any(|g| groups.contains(g))
+            {
+                continue;
+            }
+        }
 
         let mut deploy_defs = deploy_data.defs()?;
 
-        if deploy_data.merged_settings.interactive_sudo.unwrap_or(false) {
-            warn!("Interactive sudo is enabled! Using a sudo password is less secure than correctly configured SSH keys.\nPlease use keys in production environments.");
+        if deploy_data
+            .merged_settings
+            .interactive_sudo
+            .unwrap_or(false)
+        {
+            warn!(
+                "Interactive sudo is enabled! Using a sudo password is less secure than correctly configured SSH keys.\nPlease use keys in production environments."
+            );
 
             if deploy_data.merged_settings.sudo.is_some() {
-                warn!("Custom sudo commands should be configured to accept password input from stdin when using the 'interactive sudo' option. Deployment may fail if the custom command ignores stdin.");
+                warn!(
+                    "Custom sudo commands should be configured to accept password input from stdin when using the 'interactive sudo' option. Deployment may fail if the custom command ignores stdin."
+                );
             } else {
                 // this configures sudo to hide the password prompt and accept input from stdin
                 // at the time of writing, deploy_defs.sudo defaults to 'sudo -u root' when using user=root and sshUser as non-root
@@ -561,13 +662,25 @@ async fn run_deploy(
                 deploy_defs.sudo = Some(format!("{} -S -p \"\"", original));
             }
 
-            info!("You will now be prompted for the sudo password for {}.", node.node_settings.hostname);
-            let sudo_password = rpassword::prompt_password(format!("(sudo for {}) Password: ", node.node_settings.hostname)).unwrap_or("".to_string());
+            info!(
+                "You will now be prompted for the sudo password for {}.",
+                node.node_settings.hostname
+            );
+            let sudo_password = rpassword::prompt_password(format!(
+                "(sudo for {}) Password: ",
+                node.node_settings.hostname
+            ))
+            .unwrap_or("".to_string());
 
             deploy_defs.sudo_password = Some(sudo_password);
         }
 
         parts.push((deploy_flake, deploy_data, deploy_defs));
+    }
+
+    if parts.is_empty() {
+        info!("No profiles matched selection.");
+        return Ok(());
     }
 
     if interactive {
@@ -581,38 +694,264 @@ async fn run_deploy(
             |(deploy_flake, deploy_data, deploy_defs)| deploy::push::PushProfileData {
                 supports_flakes,
                 check_sigs,
-                repo: deploy_flake.repo,
-                deploy_data,
-                deploy_defs,
+                repo: deploy_flake.repo.to_string(),
+                deploy_data: deploy_data.clone(),
+                deploy_defs: deploy_defs.clone(),
                 keep_result,
-                result_path,
-                extra_build_args,
+                result_path: result_path.map(str::to_string),
+                extra_build_args: extra_build_args.to_vec(),
             },
         )
     };
 
-    for data in data_iter() {
-        let node_name: String = data.deploy_data.node_name.to_string();
-        deploy::push::build_profile(data).await.map_err(|e| {
-            RunDeployError::BuildProfile(node_name, e)
-        })?;
+    let (remote_builds, local_builds): (Vec<_>, Vec<_>) = data_iter().partition(|data| {
+        data.deploy_data
+            .merged_settings
+            .remote_build
+            .unwrap_or_default()
+    });
+
+    // the grouping by host will retain each hosts ordering by profiles_order since the fold is synchronous
+    let remote_build_map: HashMap<_, Vec<_>> =
+        remote_builds
+            .into_iter()
+            .fold(HashMap::new(), |mut accum, elem| {
+                match accum.get_mut(&elem.deploy_data.node_name) {
+                    Some(v) => {
+                        v.push(elem);
+                        accum
+                    }
+                    None => {
+                        accum.insert(elem.deploy_data.node_name.clone(), vec![elem]);
+                        accum
+                    }
+                }
+            });
+
+    // Show a progress bar only when building on more than one remote host at once
+    // (concurrent output), writing to a real terminal, and not disabled via
+    // --no-progress. Otherwise — a local build, a single remote host, output piped
+    // to a file/CI/nix-output-monitor, or the flag — nix writes its native output
+    // (native `-L`, errors, progress, or forwarded `internal-json`) directly.
+    let use_progress =
+        !no_progress && remote_build_map.len() > 1 && std::io::stderr().is_terminal();
+
+    // show progress information
+    let remote_mp = mp.clone();
+    let spinner_style = ProgressStyle::with_template("{spinner:.blue} {prefix} {sep:.blue} {msg}")
+        .expect("invalid template")
+        .with_key("sep", separator)
+        .tick_strings(&["⢎ ", "⠎⠁", "⠊⠑", "⠈⠱", " ⡱", "⢀⡰", "⢄⡠", "⢆⡀"]);
+    let (finish_icon, finish_icon_error) = if output_options.emoji {
+        ("✅", "❌")
+    } else {
+        ("[done]", "[failed]")
+    };
+    let finish_style = move || {
+        ProgressStyle::with_template(&format!("{finish_icon} {{prefix}} {{sep:.blue}} {{msg}}"))
+            .expect("invalid template")
+            .with_key("sep", separator)
+    };
+    let finish_style_error = move || {
+        ProgressStyle::with_template(&format!(
+            "{finish_icon_error} {{prefix}} {{sep:.blue}} {{msg}}"
+        ))
+        .expect("invalid template")
+        .with_key("sep", separator)
+    };
+    let new_spinner = || ProgressBar::new_spinner().with_style(spinner_style.clone());
+
+    // Build (and, for local profiles, push) phase. Each profile's build yields
+    // its realised /nix/store/... path, which every subsequent step needs:
+    // push, activate, confirm, and revoke. The async pipeline below reorders
+    // and regroups profiles by host, so closures are keyed by (node, profile)
+    // instead of threaded through a parallel Vec.
+    let (remote_results, local_results): (RemoteBuildResults, LocalBuildResults) = join!(
+        // remote builds can be run asynchronously
+        async move {
+            let mut set = JoinSet::new();
+
+            #[allow(clippy::iter_kv_map)]
+            for (_, profiles) in remote_build_map {
+                // spawn one future for each host
+                let pb = if use_progress {
+                    let pb = remote_mp.add(new_spinner());
+                    pb.enable_steady_tick(Duration::from_millis(80));
+                    Some(pb)
+                } else {
+                    None
+                };
+
+                set.spawn(async move {
+                    let mut built = Vec::new();
+                    let mut result = Ok(());
+
+                    // build profile in order, one after the other
+                    for mut profile in profiles {
+                        let nodename = profile.deploy_data.node_name.clone();
+                        let profilename = profile.deploy_data.profile_name.clone();
+                        if let Some(pb) = &pb {
+                            pb.set_prefix(format!(
+                                "Building profile '{}' on host '{}'",
+                                profilename, nodename
+                            ));
+                            pb.set_message("...");
+                            profile.deploy_data.progressbar = Some(pb.clone());
+                        }
+
+                        info!(
+                            "starting build of profile {} on node {}",
+                            profilename, nodename
+                        );
+
+                        match deploy::push::build_profile(&profile).await {
+                            Ok(closure) => built.push((nodename, profilename, closure)),
+                            Err(e) => {
+                                result =
+                                    Err(RunDeployError::BuildProfile(profilename, nodename, e));
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(pb) = &pb {
+                        match &result {
+                            Ok(()) => {
+                                pb.set_style(finish_style());
+                                pb.finish_with_message("Done!");
+                            }
+                            Err(e) => {
+                                pb.set_style(finish_style_error());
+                                pb.finish_with_message(format!("Error: {}", e));
+                            }
+                        }
+                    }
+
+                    result.map(|()| built)
+                });
+            }
+
+            set.join_all().await
+        },
+        // run local builds synchronously to prevent hardware deadlocks
+        async move {
+            let mut set = JoinSet::new();
+
+            for mut data in local_builds.into_iter() {
+                let node_name = data.deploy_data.node_name.to_string();
+                let profile_name = data.deploy_data.profile_name.to_string();
+
+                // Only render a spinner when we have to coordinate with the
+                // concurrent remote builds; otherwise let nix output natively.
+                let pb = if use_progress {
+                    let pb = mp.add(new_spinner());
+                    pb.enable_steady_tick(Duration::from_millis(80));
+                    pb.set_prefix(format!(
+                        "Building profile '{}' for host '{}'",
+                        profile_name, node_name
+                    ));
+                    pb.set_message("...");
+                    data.deploy_data.progressbar = Some(pb.clone());
+                    Some(pb)
+                } else {
+                    info!(
+                        "Building profile `{}` for node `{}`",
+                        profile_name, node_name
+                    );
+                    None
+                };
+
+                let build_result = deploy::push::build_profile(&data).await.map_err(|e| {
+                    RunDeployError::BuildProfile(profile_name.clone(), node_name.clone(), e)
+                });
+
+                match build_result {
+                    Ok(closure) => {
+                        set.spawn(async move {
+                            let data = data.clone();
+                            if let Some(pb) = &pb {
+                                pb.set_prefix(format!(
+                                    "Pushing profile '{}' to host '{}'",
+                                    profile_name, node_name
+                                ));
+                            }
+                            let res =
+                                deploy::push::push_profile(&data, &closure)
+                                    .await
+                                    .map_err(|e| {
+                                        RunDeployError::PushProfile(
+                                            profile_name.clone(),
+                                            node_name.clone(),
+                                            e,
+                                        )
+                                    });
+                            if let Some(pb) = &pb {
+                                match &res {
+                                    Ok(()) => {
+                                        pb.set_style(finish_style());
+                                        pb.finish_with_message("Done!");
+                                    }
+                                    Err(e) => {
+                                        pb.set_style(finish_style_error());
+                                        pb.finish_with_message(format!("Error: {}", e));
+                                    }
+                                }
+                            }
+                            res.map(|()| (node_name, profile_name, closure))
+                        });
+                    }
+                    Err(e) => {
+                        if let Some(pb) = &pb {
+                            pb.set_style(finish_style_error());
+                            pb.finish_with_message(format!("Error: {}", e));
+                        }
+                        // "spawn" a future that just returns the error when building locally fails
+                        // this will ensure that the deployment is actually aborted in the error
+                        // handling code below
+                        set.spawn(async move { Err(e) });
+                    }
+                }
+            }
+            set.join_all().await
+        }
+    );
+
+    // abort here if any build + push or push + build failed, and collect the
+    // realised closure for every profile that made it through
+    let mut closures: HashMap<(String, String), String> = HashMap::new();
+    for result in remote_results {
+        for (node_name, profile_name, closure) in result? {
+            closures.insert((node_name, profile_name), closure);
+        }
+    }
+    for result in local_results {
+        let (node_name, profile_name, closure) = result?;
+        closures.insert((node_name, profile_name), closure);
     }
 
-    for data in data_iter() {
-        let node_name: String = data.deploy_data.node_name.to_string();
-        deploy::push::push_profile(data).await.map_err(|e| {
-            RunDeployError::PushProfile(node_name, e)
-        })?;
-    }
-
-    let mut succeeded: Vec<(&deploy::DeployData, &deploy::DeployDefs)> = vec![];
-
-    // Run all deployments
-    // In case of an error rollback any previoulsy made deployment.
+    // Run all activations
+    // In case of an error, rollback any previoulsy made deployment.
     // Rollbacks adhere to the global seeting to auto_rollback and secondary
     // the profile's configuration
+    let mut succeeded: Vec<(&deploy::DeployData, &deploy::DeployDefs, &str)> = vec![];
     for (_, deploy_data, deploy_defs) in &parts {
-        if let Err(e) = deploy::deploy::deploy_profile(deploy_data, deploy_defs, dry_activate, boot).await
+        let closure = closures
+            .get(&(
+                deploy_data.node_name.clone(),
+                deploy_data.profile_name.clone(),
+            ))
+            .expect("every profile should have a build closure recorded");
+        if let Err(e) = deploy::deploy::deploy_profile_with_options(
+            deploy_data,
+            deploy_defs,
+            closure,
+            dry_activate,
+            boot,
+            test,
+            demarcate_output,
+            output_options,
+        )
+        .await
         {
             error!("{}", e);
             if dry_activate {
@@ -623,18 +962,34 @@ async fn run_deploy(
                 // revoking all previous deploys
                 // (adheres to profile configuration if not set explicitely by
                 //  the command line)
-                for (deploy_data, deploy_defs) in &succeeded {
+                for (deploy_data, deploy_defs, prev_closure) in &succeeded {
                     if deploy_data.merged_settings.auto_rollback.unwrap_or(true) {
-                        deploy::deploy::revoke(*deploy_data, *deploy_defs).await.map_err(|e| {
-                            RunDeployError::RevokeProfile(deploy_data.node_name.to_string(), e)
+                        deploy::deploy::revoke_with_options(
+                            deploy_data,
+                            deploy_defs,
+                            prev_closure,
+                            demarcate_output,
+                            output_options,
+                        )
+                        .await
+                        .map_err(|e| {
+                            RunDeployError::RevokeProfile(
+                                deploy_data.profile_name.to_string(),
+                                deploy_data.node_name.to_string(),
+                                e,
+                            )
                         })?;
                     }
                 }
                 return Err(RunDeployError::Rollback(deploy_data.node_name.to_string()));
             }
-            return Err(RunDeployError::DeployProfile(deploy_data.node_name.to_string(), e))
+            return Err(RunDeployError::DeployProfile(
+                deploy_data.profile_name.to_string(),
+                deploy_data.node_name.to_string(),
+                e,
+            ));
         }
-        succeeded.push((deploy_data, deploy_defs))
+        succeeded.push((deploy_data, deploy_defs, closure.as_str()))
     }
 
     Ok(())
@@ -668,39 +1023,39 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         None => Opts::parse(),
     };
 
-    deploy::init_logger(
+    let output_options = deploy::OutputOptions {
+        emoji: !opts.no_emoji,
+    };
+
+    let (mp, _handle) = deploy::init_logger_with_options(
         opts.debug_logs,
         opts.log_dir.as_deref(),
         &deploy::LoggerType::Deploy,
+        output_options,
     )?;
-
-    if opts.dry_activate && opts.boot {
-        error!("Cannot use both --dry-activate & --boot!");
-    }
 
     let deploys = opts
         .clone()
         .targets
         .unwrap_or_else(|| vec![opts.clone().target.unwrap_or_else(|| ".".to_string())]);
 
-    let deploy_flakes: Vec<DeployFlake> =
-        if let Some(file) = &opts.file {
-            deploys
-                .iter()
-                .map(|f| deploy::parse_file(file.as_str(), f.as_str()))
-                .collect::<Result<Vec<DeployFlake>, ParseFlakeError>>()?
-        }
-    else {
+    let deploy_flakes: Vec<DeployFlake> = if let Some(file) = &opts.file {
         deploys
-        .iter()
-        .map(|f| deploy::parse_flake(f.as_str()))
-          .collect::<Result<Vec<DeployFlake>, ParseFlakeError>>()?
+            .iter()
+            .map(|f| deploy::parse_file(file.as_str(), f.as_str()))
+            .collect::<Result<Vec<DeployFlake>, ParseFlakeError>>()?
+    } else {
+        deploys
+            .iter()
+            .map(|f| deploy::parse_flake(f.as_str()))
+            .collect::<Result<Vec<DeployFlake>, ParseFlakeError>>()?
     };
 
     let cmd_overrides = deploy::CmdOverrides {
         ssh_user: opts.ssh_user,
         profile_user: opts.profile_user,
         ssh_opts: opts.ssh_opts,
+        groups: opts.groups,
         fast_connection: opts.fast_connection,
         auto_rollback: opts.auto_rollback,
         hostname: opts.hostname,
@@ -711,14 +1066,16 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         dry_activate: opts.dry_activate,
         remote_build: opts.remote_build,
         sudo: opts.sudo,
-        interactive_sudo: opts.interactive_sudo
+        interactive_sudo: opts.interactive_sudo,
     };
 
     let supports_flakes = test_flake_support().await.map_err(RunError::FlakeTest)?;
     let do_not_want_flakes = opts.file.is_some();
 
     if !supports_flakes {
-        warn!("A Nix version without flakes support was detected, support for this is work in progress");
+        warn!(
+            "A Nix version without flakes support was detected, support for this is work in progress"
+        );
     }
 
     if do_not_want_flakes {
@@ -728,8 +1085,13 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
     let using_flakes = supports_flakes && !do_not_want_flakes;
 
     if !opts.skip_checks {
-        for deploy_flake in &deploy_flakes {
-            check_deployment(using_flakes, deploy_flake.repo, &opts.extra_build_args).await?;
+        let mut set = std::collections::HashSet::new();
+        deploy_flakes.iter().for_each(|item| {
+            set.insert(item.repo);
+        });
+
+        for path in set {
+            check_deployment(using_flakes, path, &opts.extra_build_args).await?;
         }
     }
     let result_path = opts.result_path.as_deref();
@@ -747,8 +1109,13 @@ pub async fn run(args: Option<&ArgMatches>) -> Result<(), RunError> {
         opts.debug_logs,
         opts.dry_activate,
         opts.boot,
+        opts.test,
         &opts.log_dir,
         opts.rollback_succeeded.unwrap_or(true),
+        opts.no_progress,
+        !opts.no_demarcate_output,
+        mp,
+        output_options,
     )
     .await?;
 

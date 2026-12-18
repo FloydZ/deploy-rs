@@ -20,7 +20,18 @@ let
     done <$refs
   '';
 
-  mkTest = { name ? "", user ? "root", flakes ? true, isLocal ? true, deployArgs }: let
+  mkTest = { name ? "", user ? "root", flakes ? true, isLocal ? true, deployArgs ? null
+           , expectCancellationWithin ? null
+           # Everything from invoking `deploy` onward. Defaults to one deploy of
+           # `deployArgs` plus the generic package-installed check. Override for
+           # tests needing multiple deploys, an expected failure, or custom checks.
+           , deploySteps ? ''
+             deploy_output = client.succeed("deploy ${deployArgs} 2>&1")
+
+             # Make sure packages are present after deployment
+             server.succeed("su ${user} -l -c 'hello | figlet' >&2")
+           ''
+           }: let
     nodes = {
       server = { nodes, ... }: {
         imports = [
@@ -112,14 +123,22 @@ let
         timeout=30
       )
 
+      ${if expectCancellationWithin != null then ''
+      # Activation is expected to fail. Assert the wait process is cancelled
+      # rather than blocking until activation_timeout, so deploy returns quickly.
+      import time
+      start = time.time()
+      out = client.fail("deploy ${deployArgs} 2>&1")
+      elapsed = time.time() - start
+      assert elapsed < ${toString expectCancellationWithin}, f"deploy took {elapsed}s, expected cancellation within ${toString expectCancellationWithin}s"
+      # Fail on the activation error, not on some other error that happens to be quick.
+      assert "intentional activation failure" in out, f"deploy failed for an unexpected reason: {out}"
+      '' else ''
       # Make sure the hello and figlet packages are missing
       server.fail("su ${user} -l -c 'hello | figlet'")
 
-      # Deploy to the server
-      client.succeed("deploy ${deployArgs}")
-
-      # Make sure packages are present after deployment
-      server.succeed("su ${user} -l -c 'hello | figlet' >&2")
+      ${deploySteps}
+      ''}
     '';
   };
 in {
@@ -172,5 +191,139 @@ in {
     name = "non-flake-with-flakes";
     flakes = true;
     deployArgs = "--file . --targets server";
+  };
+  # Verify activation failure triggers cancellation of the wait process,
+  # rather than waiting for the full activation timeout.
+  activation-failure-cancellation = mkTest {
+    name = "activation-failure-cancellation";
+    deployArgs = "-s .#failing-server --activation-timeout 60 -- --offline";
+    expectCancellationWithin = 30;
+  };
+  # Pure-evaluation test for the drvPath auto-extraction. Runs without a VM.
+  transform-deploy = import ./transform-deploy.nix { inherit pkgs; };
+  # e2e test for #261: lines forwarded from the server are prefixed with the
+  # fax machine emoji, both on stdout and stderr, while genuinely local
+  # output (deploy-rs's own log lines) is left unprefixed.
+  prefix-demarcation = mkTest {
+    name = "prefix-demarcation";
+    user = "deploy";
+    deploySteps = ''
+      deploy_output = client.succeed("deploy -s .#prefix-demarcation -- --offline 2>&1")
+
+      assert "📠 PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
+      assert "📠 PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
+      assert "Deployment confirmed." in deploy_output, deploy_output
+      assert "📠 Deployment confirmed." not in deploy_output, deploy_output
+    '';
+  };
+  # e2e test for #261's revoke() fix. A later profile fails during a
+  # multi-profile deploy, so deploy-rs rolls back the profile that already
+  # succeeded. The rollback re-runs the old activation script over its own
+  # fresh SSH session, so it must get demarcated too.
+  revoke-demarcation = mkTest {
+    name = "revoke-demarcation";
+    user = "deploy";
+    deploySteps = ''
+      # Deploy both profiles: echo-markers succeeds, always-fail fails,
+      # triggering deploy-rs's revoke() on echo-markers. There is only one
+      # generation yet, so the rollback itself fails too, but that
+      # failure's own remote output must still be demarcated correctly.
+      deploy_output = client.fail("deploy -s .#revoke-demarcation -- --offline 2>&1")
+
+      assert "📠 PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
+      assert "📠 PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
+      assert "📠 ALWAYS_FAIL_MARKER" in deploy_output, deploy_output
+      assert "Revoking previous deploys" in deploy_output, deploy_output
+      assert "📠 Revoking previous deploys" not in deploy_output, deploy_output
+      assert "📠 error: no profile version older than the current" in deploy_output, deploy_output
+    '';
+  };
+  # e2e test for --no-demarcate-output: the prefix must disappear entirely,
+  # without breaking the deploy itself.
+  no-demarcate-output = mkTest {
+    name = "no-demarcate-output";
+    user = "deploy";
+    deploySteps = ''
+      deploy_output = client.succeed(
+        "deploy --no-demarcate-output -s .#prefix-demarcation -- --offline 2>&1"
+      )
+
+      assert "PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
+      assert "PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
+      assert "Deployment confirmed." in deploy_output, deploy_output
+      assert "📠" not in deploy_output, deploy_output
+    '';
+  };
+  # e2e test for --no-emoji (#360): deploy-rs's own log lines, the remote
+  # activate and wait log lines, and the demarcation prefix all lose their
+  # emoji. Checking the remote lines also checks that deploy passes the flag
+  # on to activate-rs.
+  no-emoji = mkTest {
+    name = "no-emoji";
+    user = "deploy";
+    deploySteps = ''
+      deploy_output = client.succeed("deploy --no-emoji -s .#prefix-demarcation -- --offline 2>&1")
+
+      assert "[remote] PREFIX_TEST_STDOUT_MARKER" in deploy_output, deploy_output
+      assert "[remote] PREFIX_TEST_STDERR_MARKER" in deploy_output, deploy_output
+      assert "[remote] [activate] [" in deploy_output, deploy_output
+      assert "[deploy] [" in deploy_output, deploy_output
+      assert "Deployment confirmed." in deploy_output, deploy_output
+      for emoji in ["📠", "🚀", "⭐", "👀", "↩️", "ℹ️", "⚠️", "❌", "✅"]:
+          assert emoji not in deploy_output, deploy_output
+    '';
+  };
+  # e2e test for --no-emoji on the rollback path: the remote revoke command
+  # must get the flag too.
+  revoke-no-emoji = mkTest {
+    name = "revoke-no-emoji";
+    user = "deploy";
+    deploySteps = ''
+      deploy_output = client.fail("deploy --no-emoji -s .#revoke-demarcation -- --offline 2>&1")
+
+      assert "[remote] ALWAYS_FAIL_MARKER" in deploy_output, deploy_output
+      assert "Revoking previous deploys" in deploy_output, deploy_output
+      assert "[remote] [revoke] [" in deploy_output, deploy_output
+      for emoji in ["📠", "🚀", "⭐", "👀", "↩️", "ℹ️", "⚠️", "❌", "✅"]:
+          assert emoji not in deploy_output, deploy_output
+    '';
+  };
+  rollback-after-failed-activation = mkTest {
+    name = "rollback-after-failed-activation";
+    deploySteps = ''
+      import time
+
+      client.succeed("deploy -s .#rollback-good -- --offline 2>&1")
+      server.succeed("grep -qx good /tmp/rollback-test-generation")
+
+      start = time.time()
+      deploy_output = client.fail("deploy -s .#rollback-bad --activation-timeout 60 -- --offline 2>&1")
+      elapsed = time.time() - start
+
+      assert "ROLLBACK_BAD_MARKER" in deploy_output, deploy_output
+      assert elapsed < 30, f"deploy took {elapsed}s, expected it to return before the activation timeout"
+
+      generations = server.succeed("nix-env -p /nix/var/nix/profiles/per-user/root/rollback --list-generations")
+      assert len(generations.splitlines()) == 1, generations
+      server.succeed("grep -qx good /tmp/rollback-test-generation")
+    '';
+  };
+  # e2e test for #208. The node sets `user` but not `sshUser`, so deploy-rs must
+  # leave the login user to the client's SSH config. That user is `user`, so
+  # activation must run as it without sudo. Logging in as root and then using
+  # sudo fails the assert, and using sudo as `deploy` fails, as it has no rights.
+  ssh-config-user = mkTest {
+    name = "ssh-config-user";
+    user = "deploy";
+    deploySteps = ''
+      client.succeed(
+        "printf 'Host server\\n  User deploy\\n  StrictHostKeyChecking no\\n  UserKnownHostsFile /dev/null\\n'"
+        " > /root/.ssh/config"
+      )
+      client.succeed("deploy -s .#ssh-config-user -- --offline >&2")
+
+      login = server.succeed("cat /tmp/deploy-rs-login-user").strip()
+      assert login == "deploy no-sudo", f"expected a login as deploy without sudo, got {login!r}"
+    '';
   };
 }

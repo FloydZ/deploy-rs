@@ -4,9 +4,30 @@
 
 [package]
 name = "deploy-rs"
-version = "0.1.0"
+version = "1.0.0"
 authors = ["notgne2 <gen2@gen2.space>", "Serokell <hi@serokell.io>"]
 edition = "2018"
+resolver = "3"
+rust-version = "1.85"
+description = "A simple multi-profile Nix-flake deploy tool."
+license = "MPL-2.0"
+repository = "https://github.com/serokell/deploy-rs"
+readme = "README.md"
+keywords = ["nix", "flake", "deployment", "ssh", "operations"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [
+    ".gitignore",
+    "examples/",
+    "flake.nix",
+    "flake.lock",
+    "default.nix",
+    "shell.nix",
+    "docs/",
+    ".envrc",
+    ".github/",
+    "interface.json",
+    "nix/tests/",
+]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -24,11 +45,13 @@ serde = { version = "1.0.219", features = [ "derive" ] }
 serde_json = "1.0.140"
 signal-hook = "0.3"
 thiserror = "2.0"
-tokio = { version = "1.44.0", features = [ "process", "macros", "sync", "rt-multi-thread", "fs", "time", "io-util" ] }
+tokio = { version = "1.44.0", features = [ "process", "macros", "sync", "rt-multi-thread", "fs", "time", "io-util", "rt", "full" ] }
 toml = "0.8"
-whoami = "1.6"
 yn = "0.1"
 rpassword = "7.3.1"
+unescape = "0.1.0"
+indicatif = { version = "0.17.8", features = ["tokio", "futures"] }
+tokio-stream = { version = "0.1.16", features = ["io-util"] }
 
 
 [lib]
@@ -39,3 +62,6 @@ path = "src/lib.rs"
 lto = true
 opt-level = "s"
 codegen-units = 1
+
+[dev-dependencies]
+tokio = { version = "1.44.0", features = ["test-util"] }

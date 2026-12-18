@@ -11,6 +11,8 @@ SPDX-License-Identifier: MPL-2.0
 
 A Simple, multi-profile Nix-flake deploy tool.
 
+[![crates.io](https://img.shields.io/crates/v/deploy-rs.svg)](https://crates.io/crates/deploy-rs)
+
 Questions? Need help? Join us on Matrix: [`#deploy-rs:matrix.org`](https://matrix.to/#/#deploy-rs:matrix.org)
 
 ## Usage
@@ -28,9 +30,13 @@ Any "extra" arguments will be passed into the Nix calls, so for instance to depl
 You can try out this tool easily with `nix run`:
 - `nix run github:serokell/deploy-rs your-flake`
 
+You can also install it from [crates.io](https://crates.io/crates/deploy-rs) with `cargo install deploy-rs`, which needs Rust 1.85 or newer. This installs the `deploy` and `activate` binaries. deploy-rs still needs Nix on your machine to build and copy profiles.
+
 If you want to deploy multiple flakes or a subset of profiles with one invocation, instead of calling `deploy <flake>` you can issue `deploy --targets <flake> [<flake> ...]` where `<flake>` is supposed to take the same format as discussed before.
 
 Running in this mode, if any of the deploys fails, the deploy will be aborted and all successful deploys rolled back. `--rollback-succeeded false` can be used to override this behavior, otherwise the `auto-rollback` argument takes precedent.
+
+You can also filter which profiles are deployed by group using `deploy --groups <group> [<group> ...]`. A profile is selected if any of the requested groups appears in its merged `groups` set.
 
 If you require a signing key to push closures to your server, specify the path to it in the `LOCAL_KEY` environment variable.
 
@@ -102,7 +108,7 @@ In the above configuration, `deploy-rs` is built from the flake, not from nixpkg
     deployPkgs = import nixpkgs {
       inherit system;
       overlays = [
-        deploy-rs.overlay # or deploy-rs.overlays.default
+        deploy-rs.overlays.default
         (self: super: { deploy-rs = { inherit (pkgs) deploy-rs; lib = super.deploy-rs.lib; }; })
       ];
     };
@@ -137,6 +143,15 @@ This is the core of how `deploy-rs` was designed, any number of these can run on
   # ...generic options... (see lower section)
 }
 ```
+
+The `deploy-rs.lib.<system>.activate` set provides a helper for each kind of profile:
+
+- `activate.nixos <nixosConfiguration>` — activate a NixOS system (runs `switch-to-configuration`).
+- `activate.home-manager <hmConfiguration>` — activate a home-manager generation.
+- `activate.darwin <darwinConfiguration>` — activate a nix-darwin system.
+- `activate.custom <drv> "<activation command>"` — wrap any derivation with a custom activation script (as shown above).
+- `activate.profile <drv>` — install a package (or `buildEnv`) into the target user's nix3 `nix profile`, replacing any previous generation with the same name.
+- `activate.noop <drv>` — deploy the closure without running any activation.
 
 ### Node
 
@@ -185,10 +200,10 @@ This is a set of options that can be put in any of the above definitions, with t
 ```nix
 {
   # This is the user that deploy-rs will use when connecting.
-  # This will default to your own username if not specified anywhere
+  # If not specified anywhere, SSH decides: the `User` in your SSH config, or your own username
   sshUser = "admin";
 
-  # This is the user that the profile will be deployed to (will use sudo if not the same as above).
+  # This is the user that the profile will be deployed to (will use sudo if not the user SSH logs in as).
   # If `sshUser` is specified, this will be the default (though it will _not_ default to your own username)
   user = "root";
 
@@ -203,6 +218,10 @@ This is a set of options that can be put in any of the above definitions, with t
 
   # This is an optional list of arguments that will be passed to SSH.
   sshOpts = [ "-p" "2121" ];
+
+  # Optional groups used for filtering deployments.
+  # Can be a string or a list of strings; values from profile > node > deploy are merged as a set (deduplicated).
+  groups = [ "web" "prod" ];
 
   # Fast connection to the node. If this is true, copy the whole closure instead of letting the node substitute.
   # This defaults to `false`

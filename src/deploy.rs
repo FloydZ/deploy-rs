@@ -4,12 +4,15 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use log::{debug, info, trace};
+use log::{debug, info, trace, warn};
 use std::path::Path;
 use thiserror::Error;
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
-use crate::{DeployDataDefsError, DeployDefs, ProfileInfo};
+use crate::{command, DeployDataDefsError, DeployDefs, ProfileInfo};
 
 struct ActivateCommandData<'a> {
     sudo: &'a Option<String>,
@@ -23,10 +26,23 @@ struct ActivateCommandData<'a> {
     log_dir: Option<&'a str>,
     dry_activate: bool,
     boot: bool,
+    test: bool,
+    no_emoji: bool,
+}
+
+fn make_ssh_addr(user: &Option<String>, hostname: &str) -> String {
+    match user {
+        Some(user) => format!("{}@{}", user, hostname),
+        None => hostname.into(),
+    }
 }
 
 fn build_activate_command(data: &ActivateCommandData) -> String {
     let mut self_activate_command = format!("{}/activate-rs", data.closure);
+
+    if data.no_emoji {
+        self_activate_command = format!("{} --no-emoji", self_activate_command);
+    }
 
     if data.debug_logs {
         self_activate_command = format!("{} --debug-logs", self_activate_command);
@@ -75,6 +91,10 @@ fn build_activate_command(data: &ActivateCommandData) -> String {
         self_activate_command = format!("{} --boot", self_activate_command);
     }
 
+    if data.test {
+        self_activate_command = format!("{} --test", self_activate_command);
+    }
+
     if let Some(sudo_cmd) = &data.sudo {
         self_activate_command = format!("{} {}", sudo_cmd, self_activate_command);
     }
@@ -92,6 +112,7 @@ fn test_activation_command_builder() {
     let auto_rollback = true;
     let dry_activate = false;
     let boot = false;
+    let test = false;
     let temp_path = Path::new("/tmp");
     let confirm_timeout = 30;
     let magic_rollback = true;
@@ -111,8 +132,30 @@ fn test_activation_command_builder() {
             log_dir,
             dry_activate,
             boot,
+            test,
+            no_emoji: false,
         }),
         "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt activate '/nix/store/blah/etc' --profile-path '/blah/profiles/test' --temp-path '/tmp' --confirm-timeout 30 --magic-rollback --auto-rollback"
+            .to_string(),
+    );
+
+    assert_eq!(
+        build_activate_command(&ActivateCommandData {
+            sudo: &sudo,
+            profile_info,
+            closure,
+            auto_rollback,
+            temp_path,
+            confirm_timeout,
+            magic_rollback,
+            debug_logs,
+            log_dir,
+            dry_activate,
+            boot,
+            test,
+            no_emoji: true,
+        }),
+        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt activate '/nix/store/blah/etc' --profile-path '/blah/profiles/test' --temp-path '/tmp' --confirm-timeout 30 --magic-rollback --auto-rollback"
             .to_string(),
     );
 }
@@ -124,10 +167,15 @@ struct WaitCommandData<'a> {
     activation_timeout: Option<u16>,
     debug_logs: bool,
     log_dir: Option<&'a str>,
+    no_emoji: bool,
 }
 
 fn build_wait_command(data: &WaitCommandData) -> String {
     let mut self_activate_command = format!("{}/activate-rs", data.closure);
+
+    if data.no_emoji {
+        self_activate_command = format!("{} --no-emoji", self_activate_command);
+    }
 
     if data.debug_logs {
         self_activate_command = format!("{} --debug-logs", self_activate_command);
@@ -144,7 +192,10 @@ fn build_wait_command(data: &WaitCommandData) -> String {
         data.temp_path.display(),
     );
     if let Some(activation_timeout) = data.activation_timeout {
-        self_activate_command = format!("{} --activation-timeout {}", self_activate_command, activation_timeout);
+        self_activate_command = format!(
+            "{} --activation-timeout {}",
+            self_activate_command, activation_timeout
+        );
     }
 
     if let Some(sudo_cmd) = &data.sudo {
@@ -170,9 +221,24 @@ fn test_wait_command_builder() {
             temp_path,
             activation_timeout,
             debug_logs,
-            log_dir
+            log_dir,
+            no_emoji: false,
         }),
         "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt wait '/nix/store/blah/etc' --temp-path '/tmp' --activation-timeout 600"
+            .to_string(),
+    );
+
+    assert_eq!(
+        build_wait_command(&WaitCommandData {
+            sudo: &sudo,
+            closure,
+            temp_path,
+            activation_timeout,
+            debug_logs,
+            log_dir,
+            no_emoji: true,
+        }),
+        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt wait '/nix/store/blah/etc' --temp-path '/tmp' --activation-timeout 600"
             .to_string(),
     );
 }
@@ -183,10 +249,15 @@ struct RevokeCommandData<'a> {
     profile_info: ProfileInfo,
     debug_logs: bool,
     log_dir: Option<&'a str>,
+    no_emoji: bool,
 }
 
 fn build_revoke_command(data: &RevokeCommandData) -> String {
     let mut self_activate_command = format!("{}/activate-rs", data.closure);
+
+    if data.no_emoji {
+        self_activate_command = format!("{} --no-emoji", self_activate_command);
+    }
 
     if data.debug_logs {
         self_activate_command = format!("{} --debug-logs", self_activate_command);
@@ -223,7 +294,7 @@ fn build_revoke_command(data: &RevokeCommandData) -> String {
 fn test_revoke_command_builder() {
     let sudo = Some("sudo -u test".to_string());
     let closure = "/nix/store/blah/etc";
-    let profile_info = ProfileInfo::ProfilePath {
+    let profile_info = || ProfileInfo::ProfilePath {
         profile_path: "/nix/var/nix/per-user/user/profile".to_string(),
     };
     let debug_logs = true;
@@ -233,47 +304,73 @@ fn test_revoke_command_builder() {
         build_revoke_command(&RevokeCommandData {
             sudo: &sudo,
             closure,
-            profile_info,
+            profile_info: profile_info(),
             debug_logs,
-            log_dir
+            log_dir,
+            no_emoji: false,
         }),
         "sudo -u test /nix/store/blah/etc/activate-rs --debug-logs --log-dir /tmp/something.txt revoke --profile-path '/nix/var/nix/per-user/user/profile'"
             .to_string(),
     );
+
+    assert_eq!(
+        build_revoke_command(&RevokeCommandData {
+            sudo: &sudo,
+            closure,
+            profile_info: profile_info(),
+            debug_logs,
+            log_dir,
+            no_emoji: true,
+        }),
+        "sudo -u test /nix/store/blah/etc/activate-rs --no-emoji --debug-logs --log-dir /tmp/something.txt revoke --profile-path '/nix/var/nix/per-user/user/profile'"
+            .to_string(),
+    );
 }
 
-async fn handle_sudo_stdin(ssh_activate_child: &mut tokio::process::Child, deploy_defs: &DeployDefs) -> Result<(), std::io::Error> {
+async fn handle_sudo_stdin(
+    ssh_activate_child: &mut tokio::process::Child,
+    deploy_defs: &DeployDefs,
+) -> Result<(), std::io::Error> {
     match ssh_activate_child.stdin.as_mut() {
         Some(stdin) => {
-            let _ = stdin.write_all(format!("{}\n",deploy_defs.sudo_password.clone().unwrap_or("".to_string())).as_bytes()).await;
+            let _ = stdin
+                .write_all(
+                    format!(
+                        "{}\n",
+                        deploy_defs.sudo_password.clone().unwrap_or("".to_string())
+                    )
+                    .as_bytes(),
+                )
+                .await;
             Ok(())
         }
-        None => {
-            Err(
-                std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "Failed to open stdin for sudo command",
-                )
-            )
-        }
+        None => Err(std::io::Error::other(
+            "Failed to open stdin for sudo command",
+        )),
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum SSHConfirmError {}
+
+impl command::HasCommandError for SSHConfirmError {
+    fn title() -> String {
+        "SSH confirmation command (the server should roll back)".to_string()
     }
 }
 
 #[derive(Error, Debug)]
 pub enum ConfirmProfileError {
-    #[error("Failed to run confirmation command over SSH (the server should roll back): {0}")]
-    SSHConfirm(std::io::Error),
-    #[error(
-        "Confirming activation over SSH resulted in a bad exit code (the server should roll back): {0:?}"
-    )]
-    SSHConfirmExit(Option<i32>),
+    #[error("{0}")]
+    SSHConfirm(#[from] command::CommandError<SSHConfirmError>),
 }
 
 pub async fn confirm_profile(
-    deploy_data: &super::DeployData<'_>,
+    deploy_data: &super::DeployData,
     deploy_defs: &super::DeployDefs,
     temp_path: &Path,
     ssh_addr: &str,
+    closure: &str,
 ) -> Result<(), ConfirmProfileError> {
     let mut ssh_confirm_command = Command::new("ssh");
     ssh_confirm_command
@@ -284,7 +381,7 @@ pub async fn confirm_profile(
         ssh_confirm_command.arg(ssh_opt);
     }
 
-    let lock_path = super::make_lock_path(temp_path, &deploy_data.profile.profile_settings.path);
+    let lock_path = super::make_lock_path(temp_path, closure);
 
     let mut confirm_command = format!("rm {}", lock_path.display());
     if let Some(sudo_cmd) = &deploy_defs.sudo {
@@ -299,23 +396,34 @@ pub async fn confirm_profile(
     let mut ssh_confirm_child = ssh_confirm_command
         .arg(confirm_command)
         .spawn()
-        .map_err(ConfirmProfileError::SSHConfirm)?;
-    
-    if deploy_data.merged_settings.interactive_sudo.unwrap_or(false) {
+        .map_err(|e| ConfirmProfileError::SSHConfirm(command::CommandError::RunError(e)))?;
+
+    if deploy_data
+        .merged_settings
+        .interactive_sudo
+        .unwrap_or(false)
+    {
         trace!("[confirm] Piping in sudo password");
         handle_sudo_stdin(&mut ssh_confirm_child, deploy_defs)
             .await
-            .map_err(ConfirmProfileError::SSHConfirm)?;
+            .map_err(|err| ConfirmProfileError::SSHConfirm(command::CommandError::RunError(err)))?;
     }
 
     let ssh_confirm_exit_status = ssh_confirm_child
         .wait()
         .await
-        .map_err(ConfirmProfileError::SSHConfirm)?; 
+        .map_err(|err| ConfirmProfileError::SSHConfirm(command::CommandError::RunError(err)))?;
 
     match ssh_confirm_exit_status.code() {
         Some(0) => (),
-        a => return Err(ConfirmProfileError::SSHConfirmExit(a)),
+        _exit_code => {
+            return Err(ConfirmProfileError::SSHConfirm(
+                command::CommandError::ExitStatus(
+                    ssh_confirm_exit_status,
+                    format!("{:?}", ssh_confirm_command),
+                ),
+            ))
+        }
     };
 
     info!("Deployment confirmed.");
@@ -324,24 +432,37 @@ pub async fn confirm_profile(
 }
 
 #[derive(Error, Debug)]
-pub enum DeployProfileError {
+pub enum SSHActivateError {
     #[error("Failed to spawn activation command over SSH: {0}")]
-    SSHSpawnActivate(std::io::Error),
-
-    #[error("Failed to run activation command over SSH: {0}")]
-    SSHActivate(std::io::Error),
-    #[error("Activating over SSH resulted in a bad exit code: {0:?}")]
-    SSHActivateExit(Option<i32>),
-    #[error("Activating over SSH resulted in a bad exit code: {0:?}")]
-    SSHActivateTimeout(tokio::sync::oneshot::error::RecvError),
-
-    #[error("Failed to run wait command over SSH: {0}")]
-    SSHWait(std::io::Error),
-    #[error("Waiting over SSH resulted in a bad exit code: {0:?}")]
-    SSHWaitExit(Option<i32>),
-
+    OtherError(std::io::Error),
     #[error("Failed to pipe to child stdin: {0}")]
-    SSHActivatePipe(std::io::Error),
+    PipeError(std::io::Error),
+    #[error("Activating over SSH resulted in a bad exit code: {0:?}")]
+    Timeout(tokio::sync::oneshot::error::RecvError),
+}
+
+impl command::HasCommandError for SSHActivateError {
+    fn title() -> String {
+        "SSH activation command".to_string()
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum SSHWaitError {}
+
+impl command::HasCommandError for SSHWaitError {
+    fn title() -> String {
+        "SSH wait command".to_string()
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum DeployProfileError {
+    #[error("{0}")]
+    SSHActivate(#[from] command::CommandError<SSHActivateError>),
+
+    #[error("{0}")]
+    SSHWait(#[from] command::CommandError<SSHWaitError>),
 
     #[error("Error confirming deployment: {0}")]
     Confirm(#[from] ConfirmProfileError),
@@ -349,12 +470,116 @@ pub enum DeployProfileError {
     InvalidDeployDataDefs(#[from] DeployDataDefsError),
 }
 
+async fn forward_reader<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    mut reader: R,
+    mut writer: W,
+    no_emoji: bool,
+) -> std::io::Result<()> {
+    const BUF_SIZE: usize = 65536;
+    let prefix: &[u8] = if no_emoji {
+        b"[remote]"
+    } else {
+        "📠".as_bytes()
+    };
+    let mut buf = [0u8; BUF_SIZE];
+
+    // We could instead use None, but having '\n' here is simpler and has the same effect.
+    let mut previous_byte = b'\n';
+    let mut out = Vec::with_capacity(BUF_SIZE);
+    loop {
+        let num_bytes_read = reader.read(&mut buf[..]).await?;
+        if num_bytes_read == 0 {
+            return Ok(());
+        }
+
+        out.clear();
+        buf[..num_bytes_read].iter().for_each(|current_byte| {
+            if previous_byte == b'\n' {
+                out.extend_from_slice(prefix);
+                out.push(b' ');
+            }
+            out.push(*current_byte);
+            previous_byte = *current_byte;
+        });
+
+        if let Err(err) = writer.write_all(&out[..]).await {
+            // Keep draining the reader so the child on the other end of the
+            // pipe never blocks trying to write more than its OS pipe buffer
+            // holds, even though we can no longer show its output.
+            while reader.read(&mut buf[..]).await? != 0 {}
+            return Err(err);
+        }
+    }
+}
+
+fn warn_stdstream_task_err(stream_name: &str, stdstream_task_result: Result<(), std::io::Error>) {
+    if let Err(err) = stdstream_task_result {
+        warn!("Error while decoding {}: {}", stream_name, err)
+    }
+}
+
+async fn read_remote_process_child(
+    mut process_child: tokio::process::Child,
+    demarcate: bool,
+    no_emoji: bool,
+) -> Result<std::process::ExitStatus, std::io::Error> {
+    if !demarcate {
+        return process_child.wait().await;
+    }
+
+    let stdout = process_child.stdout.take().expect("stdout piped");
+    let stderr = process_child.stderr.take().expect("stderr piped");
+
+    let stdout_task = forward_reader(stdout, tokio::io::stdout(), no_emoji);
+    let stderr_task = forward_reader(stderr, tokio::io::stderr(), no_emoji);
+
+    let (result, stdout_task_result, stderr_task_result) =
+        tokio::join!(process_child.wait(), stdout_task, stderr_task);
+
+    warn_stdstream_task_err("stdout", stdout_task_result);
+    warn_stdstream_task_err("stderr", stderr_task_result);
+
+    result
+}
+
 pub async fn deploy_profile(
-    deploy_data: &super::DeployData<'_>,
+    deploy_data: &super::DeployData,
     deploy_defs: &super::DeployDefs,
+    closure: &str,
     dry_activate: bool,
     boot: bool,
+    test: bool,
+    demarcate_output: bool,
 ) -> Result<(), DeployProfileError> {
+    deploy_profile_with_options(
+        deploy_data,
+        deploy_defs,
+        closure,
+        dry_activate,
+        boot,
+        test,
+        demarcate_output,
+        crate::OutputOptions::default(),
+    )
+    .await
+}
+
+/// Like `deploy_profile`, but `options` sets how the remote log lines and the
+/// prefix on forwarded remote output look. With `options.emoji` false, the
+/// target's `activate-rs` must support `--no-emoji`, or the remote command fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn deploy_profile_with_options(
+    deploy_data: &super::DeployData,
+    deploy_defs: &super::DeployDefs,
+    closure: &str,
+    dry_activate: bool,
+    boot: bool,
+    test: bool,
+    demarcate_output: bool,
+    options: crate::OutputOptions,
+) -> Result<(), DeployProfileError> {
+    let no_emoji = !options.emoji;
+
     if !dry_activate {
         info!(
             "Activating profile `{}` for node `{}`",
@@ -378,15 +603,17 @@ pub async fn deploy_profile(
     let self_activate_command = build_activate_command(&ActivateCommandData {
         sudo: &deploy_defs.sudo,
         profile_info: &deploy_data.get_profile_info()?,
-        closure: &deploy_data.profile.profile_settings.path,
+        closure,
         auto_rollback,
-        temp_path: temp_path,
+        temp_path,
         confirm_timeout,
         magic_rollback,
         debug_logs: deploy_data.debug_logs,
-        log_dir: deploy_data.log_dir,
+        log_dir: deploy_data.log_dir.as_deref(),
         dry_activate,
         boot,
+        test,
+        no_emoji,
     });
 
     debug!("Constructed activation command: {}", self_activate_command);
@@ -396,39 +623,73 @@ pub async fn deploy_profile(
         None => &deploy_data.node.node_settings.hostname,
     };
 
-    let ssh_addr = format!("{}@{}", deploy_defs.ssh_user, hostname);
+    let ssh_addr = make_ssh_addr(&deploy_defs.ssh_user, hostname);
 
     let mut ssh_activate_command = Command::new("ssh");
     ssh_activate_command
         .arg(&ssh_addr)
         .stdin(std::process::Stdio::piped());
+    if demarcate_output {
+        // Only piped when we actually plan to drain and re-print it via
+        // read_remote_process_child; otherwise leaving it inherited lets
+        // output stream directly to the terminal.
+        ssh_activate_command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+    }
 
     for ssh_opt in &deploy_data.merged_settings.ssh_opts {
-        ssh_activate_command.arg(&ssh_opt);
+        ssh_activate_command.arg(ssh_opt);
     }
 
     if !magic_rollback || dry_activate || boot {
         let mut ssh_activate_child = ssh_activate_command
             .arg(self_activate_command)
             .spawn()
-            .map_err(DeployProfileError::SSHSpawnActivate)?;
+            .map_err(|err| {
+                DeployProfileError::SSHActivate(command::CommandError::OtherError(
+                    SSHActivateError::OtherError(err),
+                ))
+            })?;
 
-        if deploy_data.merged_settings.interactive_sudo.unwrap_or(false) {
+        if deploy_data
+            .merged_settings
+            .interactive_sudo
+            .unwrap_or(false)
+        {
             trace!("[activate] Piping in sudo password");
             handle_sudo_stdin(&mut ssh_activate_child, deploy_defs)
                 .await
-                .map_err(DeployProfileError::SSHActivatePipe)?;
+                .map_err(|err| {
+                    DeployProfileError::SSHActivate(command::CommandError::OtherError(
+                        SSHActivateError::PipeError(err),
+                    ))
+                })?;
         }
 
-        let ssh_activate_exit_status = ssh_activate_child
-            .wait()
-            .await
-            .map_err(DeployProfileError::SSHActivate)?;
+        let ssh_activate_result =
+            read_remote_process_child(ssh_activate_child, demarcate_output, no_emoji).await;
 
-        match ssh_activate_exit_status.code() {
-            Some(0) => (),
-            a => return Err(DeployProfileError::SSHActivateExit(a)),
-        };
+        match ssh_activate_result {
+            Err(err) => {
+                return Err(DeployProfileError::SSHActivate(
+                    command::CommandError::RunError(err),
+                ))
+            }
+            Ok(ssh_activate_exit_status) => {
+                match ssh_activate_exit_status.code() {
+                    Some(0) => (),
+                    _exit_code => {
+                        return Err(DeployProfileError::SSHActivate(
+                            command::CommandError::ExitStatus(
+                                ssh_activate_exit_status,
+                                format!("{:?}", ssh_activate_command),
+                            ),
+                        ))
+                    }
+                };
+            }
+        }
 
         if dry_activate {
             info!("Completed dry-activate!");
@@ -440,11 +701,12 @@ pub async fn deploy_profile(
     } else {
         let self_wait_command = build_wait_command(&WaitCommandData {
             sudo: &deploy_defs.sudo,
-            closure: &deploy_data.profile.profile_settings.path,
-            temp_path: temp_path,
-            activation_timeout: activation_timeout,
+            closure,
+            temp_path,
+            activation_timeout,
             debug_logs: deploy_data.debug_logs,
-            log_dir: deploy_data.log_dir,
+            log_dir: deploy_data.log_dir.as_deref(),
+            no_emoji,
         });
 
         debug!("Constructed wait command: {}", self_wait_command);
@@ -452,13 +714,25 @@ pub async fn deploy_profile(
         let mut ssh_activate_child = ssh_activate_command
             .arg(self_activate_command)
             .spawn()
-            .map_err(DeployProfileError::SSHSpawnActivate)?;
+            .map_err(|err| {
+                DeployProfileError::SSHActivate(command::CommandError::OtherError(
+                    SSHActivateError::OtherError(err),
+                ))
+            })?;
 
-        if deploy_data.merged_settings.interactive_sudo.unwrap_or(false) {
+        if deploy_data
+            .merged_settings
+            .interactive_sudo
+            .unwrap_or(false)
+        {
             trace!("[activate] Piping in sudo password");
             handle_sudo_stdin(&mut ssh_activate_child, deploy_defs)
                 .await
-                .map_err(DeployProfileError::SSHActivatePipe)?;
+                .map_err(|err| {
+                    DeployProfileError::SSHActivate(command::CommandError::OtherError(
+                        SSHActivateError::PipeError(err),
+                    ))
+                })?;
         }
 
         info!("Creating activation waiter");
@@ -467,7 +741,12 @@ pub async fn deploy_profile(
         ssh_wait_command
             .arg(&ssh_addr)
             .stdin(std::process::Stdio::piped());
-        
+        if demarcate_output {
+            ssh_wait_command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+        }
+
         for ssh_opt in &deploy_data.merged_settings.ssh_opts {
             ssh_wait_command.arg(ssh_opt);
         }
@@ -476,86 +755,149 @@ pub async fn deploy_profile(
         let (send_activated, recv_activated) = tokio::sync::oneshot::channel();
 
         let thread = tokio::spawn(async move {
-            let o = ssh_activate_child.wait_with_output().await;
+            let ssh_activate_result =
+                read_remote_process_child(ssh_activate_child, demarcate_output, no_emoji).await;
 
-            let maybe_err = match o {
-                Err(x) => Some(DeployProfileError::SSHActivate(x)),
-                Ok(ref x) => match x.status.code() {
+            let maybe_err = match ssh_activate_result {
+                Err(err) => Some(DeployProfileError::SSHActivate(
+                    command::CommandError::RunError(err),
+                )),
+                Ok(ref exit_status) => match exit_status.code() {
                     Some(0) => None,
-                    a => Some(DeployProfileError::SSHActivateExit(a)),
+                    _exit_code => Some(DeployProfileError::SSHActivate(
+                        command::CommandError::ExitStatus(
+                            *exit_status,
+                            format!("{:?}", ssh_activate_command),
+                        ),
+                    )),
                 },
             };
 
             if let Some(err) = maybe_err {
-                send_activate.send(err).unwrap();
+                // The receiver is gone if the main task already returned; that is fine.
+                let _ = send_activate.send(err);
             }
 
-            send_activated.send(()).unwrap();
+            let _ = send_activated.send(());
         });
 
         let mut ssh_wait_child = ssh_wait_command
             .arg(self_wait_command)
             .spawn()
-            .map_err(DeployProfileError::SSHWait)?;
+            .map_err(|err| DeployProfileError::SSHWait(command::CommandError::RunError(err)))?;
 
-        if deploy_data.merged_settings.interactive_sudo.unwrap_or(false) {
+        if deploy_data
+            .merged_settings
+            .interactive_sudo
+            .unwrap_or(false)
+        {
             trace!("[wait] Piping in sudo password");
             handle_sudo_stdin(&mut ssh_wait_child, deploy_defs)
                 .await
-                .map_err(DeployProfileError::SSHActivatePipe)?;
+                .map_err(|err| {
+                    DeployProfileError::SSHActivate(command::CommandError::OtherError(
+                        SSHActivateError::PipeError(err),
+                    ))
+                })?;
         }
 
         tokio::select! {
-            x = ssh_wait_child.wait() => {
+            x = read_remote_process_child(ssh_wait_child, demarcate_output, no_emoji) => {
                 debug!("Wait command ended");
-                match x.map_err(DeployProfileError::SSHWait)?.code() {
+                let status = x.map_err(|err| DeployProfileError::SSHWait(command::CommandError::RunError(err)))?;
+                match status.code() {
                     Some(0) => (),
-                    a => return Err(DeployProfileError::SSHWaitExit(a)),
+                    _exit_code => return Err(DeployProfileError::SSHWait(
+                        command::CommandError::ExitStatus(status, format!("{:?}", ssh_wait_command))
+                    )),
                 };
             },
             x = recv_activate => {
-                debug!("Activate command exited with an error");
-                return Err(x.unwrap());
+                match x {
+                    Ok(err) => {
+                        debug!("Activate command exited with an error");
+                        return Err(err);
+                    }
+                    // The sender was dropped without sending an error, which means
+                    // activation finished successfully before the wait command returned.
+                    Err(_) => debug!("Activation finished before the wait command returned"),
+                }
             },
         }
 
         info!("Success activating, attempting to confirm activation");
 
-        let c = confirm_profile(deploy_data, deploy_defs, temp_path, &ssh_addr).await;
-        recv_activated.await.map_err(|x| DeployProfileError::SSHActivateTimeout(x))?;
+        let c = confirm_profile(deploy_data, deploy_defs, temp_path, &ssh_addr, closure).await;
+        recv_activated.await.map_err(|x| {
+            DeployProfileError::SSHActivate(command::CommandError::OtherError(
+                SSHActivateError::Timeout(x),
+            ))
+        })?;
         c?;
 
-        thread
-            .await
-            .map_err(|x| DeployProfileError::SSHActivate(x.into()))?;
+        thread.await.map_err(|x| {
+            DeployProfileError::SSHActivate(command::CommandError::RunError(x.into()))
+        })?;
     }
 
     Ok(())
 }
 
 #[derive(Error, Debug)]
-pub enum RevokeProfileError {
+pub enum SSHRevokeError {
     #[error("Failed to spawn revocation command over SSH: {0}")]
-    SSHSpawnRevoke(std::io::Error),
+    SpawnRevokeError(std::io::Error),
+}
 
-    #[error("Error revoking deployment: {0}")]
-    SSHRevoke(std::io::Error),
-    #[error("Revoking over SSH resulted in a bad exit code: {0:?}")]
-    SSHRevokeExit(Option<i32>),
+impl command::HasCommandError for SSHRevokeError {
+    fn title() -> String {
+        "SSH revoke command".to_string()
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum RevokeProfileError {
+    #[error("{0}")]
+    SSHRevoke(#[from] command::CommandError<SSHRevokeError>),
 
     #[error("Deployment data invalid: {0}")]
     InvalidDeployDataDefs(#[from] DeployDataDefsError),
 }
 pub async fn revoke(
-    deploy_data: &crate::DeployData<'_>,
+    deploy_data: &crate::DeployData,
     deploy_defs: &crate::DeployDefs,
+    closure: &str,
+    demarcate_output: bool,
 ) -> Result<(), RevokeProfileError> {
+    revoke_with_options(
+        deploy_data,
+        deploy_defs,
+        closure,
+        demarcate_output,
+        crate::OutputOptions::default(),
+    )
+    .await
+}
+
+/// Like `revoke`, but `options` sets how the remote log lines and the prefix
+/// on forwarded remote output look. With `options.emoji` false, the target's
+/// `activate-rs` must support `--no-emoji`, or the remote command fails.
+pub async fn revoke_with_options(
+    deploy_data: &crate::DeployData,
+    deploy_defs: &crate::DeployDefs,
+    closure: &str,
+    demarcate_output: bool,
+    options: crate::OutputOptions,
+) -> Result<(), RevokeProfileError> {
+    let no_emoji = !options.emoji;
+
     let self_revoke_command = build_revoke_command(&RevokeCommandData {
         sudo: &deploy_defs.sudo,
-        closure: &deploy_data.profile.profile_settings.path,
+        closure,
         profile_info: deploy_data.get_profile_info()?,
         debug_logs: deploy_data.debug_logs,
-        log_dir: deploy_data.log_dir,
+        log_dir: deploy_data.log_dir.as_deref(),
+        no_emoji,
     });
 
     debug!("Constructed revoke command: {}", self_revoke_command);
@@ -565,36 +907,221 @@ pub async fn revoke(
         None => &deploy_data.node.node_settings.hostname,
     };
 
-    let ssh_addr = format!("{}@{}", deploy_defs.ssh_user, hostname);
+    let ssh_addr = make_ssh_addr(&deploy_defs.ssh_user, hostname);
 
-    let mut ssh_activate_command = Command::new("ssh");
-    ssh_activate_command
+    let mut ssh_revoke_command = Command::new("ssh");
+    ssh_revoke_command
         .arg(&ssh_addr)
         .stdin(std::process::Stdio::piped());
-
-    for ssh_opt in &deploy_data.merged_settings.ssh_opts {
-        ssh_activate_command.arg(&ssh_opt);
+    if demarcate_output {
+        ssh_revoke_command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
     }
 
-    let mut ssh_revoke_child = ssh_activate_command
+    for ssh_opt in &deploy_data.merged_settings.ssh_opts {
+        ssh_revoke_command.arg(ssh_opt);
+    }
+
+    let mut ssh_revoke_child = ssh_revoke_command
         .arg(self_revoke_command)
         .spawn()
-        .map_err(RevokeProfileError::SSHSpawnRevoke)?;
+        .map_err(|err| {
+            RevokeProfileError::SSHRevoke(command::CommandError::OtherError(
+                SSHRevokeError::SpawnRevokeError(err),
+            ))
+        })?;
 
-    if deploy_data.merged_settings.interactive_sudo.unwrap_or(false) {
+    if deploy_data
+        .merged_settings
+        .interactive_sudo
+        .unwrap_or(false)
+    {
         trace!("[revoke] Piping in sudo password");
         handle_sudo_stdin(&mut ssh_revoke_child, deploy_defs)
             .await
-            .map_err(RevokeProfileError::SSHRevoke)?;
+            .map_err(|err| RevokeProfileError::SSHRevoke(command::CommandError::RunError(err)))?;
     }
 
-    let result = ssh_revoke_child.wait_with_output().await;
-
-    match result {
-        Err(x) => Err(RevokeProfileError::SSHRevoke(x)),
-        Ok(ref x) => match x.status.code() {
+    let ssh_revoke_result =
+        read_remote_process_child(ssh_revoke_child, demarcate_output, no_emoji).await;
+    match ssh_revoke_result {
+        Err(x) => Err(RevokeProfileError::SSHRevoke(
+            command::CommandError::RunError(x),
+        )),
+        Ok(ref exit_status) => match exit_status.code() {
             Some(0) => Ok(()),
-            a => Err(RevokeProfileError::SSHRevokeExit(a)),
+            _exit_code => Err(RevokeProfileError::SSHRevoke(
+                command::CommandError::ExitStatus(
+                    *exit_status,
+                    format!("{:?}", ssh_revoke_command),
+                ),
+            )),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_forward_reader_prefixes_each_line() {
+        let mut out = Vec::new();
+        forward_reader(&b"hello\nworld\n"[..], &mut out, false)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "📠 hello\n📠 world\n");
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_prefixes_last_line_without_trailing_newline() {
+        let mut out = Vec::new();
+        forward_reader(&b"hello\nworld"[..], &mut out, false)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "📠 hello\n📠 world");
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_empty_input() {
+        let mut out = Vec::new();
+        forward_reader(&b""[..], &mut out, false).await.unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_prefixes_blank_lines_between_content() {
+        let mut out = Vec::new();
+        forward_reader(&b"a\n\n\nb\n"[..], &mut out, false)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "📠 a\n📠 \n📠 \n📠 b\n");
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_prefixes_leading_newline() {
+        let mut out = Vec::new();
+        forward_reader(&b"\nfoo\n"[..], &mut out, false)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "📠 \n📠 foo\n");
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_long_line_split_across_many_reads() {
+        let (mut writer, reader) = tokio::io::duplex(4);
+        let input: Vec<u8> = (0..500).map(|_| b'x').collect();
+        let expected_body = String::from_utf8(input.clone()).unwrap();
+
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&input).await.unwrap();
+        });
+
+        let mut out = Vec::new();
+        forward_reader(reader, &mut out, false).await.unwrap();
+        write_task.await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("📠 {}", expected_body)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_no_emoji_prefixes_each_line() {
+        let mut out = Vec::new();
+        forward_reader(&b"hello\n\nworld"[..], &mut out, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[remote] hello\n[remote] \n[remote] world"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_no_emoji_newline_split_across_reads() {
+        let (mut writer, reader) = tokio::io::duplex(1);
+
+        let write_task = tokio::spawn(async move {
+            writer.write_all(b"abc\ndef\n").await.unwrap();
+        });
+
+        let mut out = Vec::new();
+        forward_reader(reader, &mut out, true).await.unwrap();
+        write_task.await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[remote] abc\n[remote] def\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_newline_split_across_reads() {
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let input = b"abc\ndef\n".to_vec();
+
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&input).await.unwrap();
+        });
+
+        let mut out = Vec::new();
+        forward_reader(reader, &mut out, false).await.unwrap();
+        write_task.await.unwrap();
+
+        assert_eq!(String::from_utf8(out).unwrap(), "📠 abc\n📠 def\n");
+    }
+
+    struct AlwaysFailWriter;
+
+    impl tokio::io::AsyncWrite for AlwaysFailWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("write always fails")))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_forward_reader_drains_reader_after_write_failure() {
+        // Regression test: if the local write fails, forward_reader must
+        // keep draining the reader until EOF instead of abandoning it, so
+        // the remote child on the other end of the pipe never blocks on a
+        // full OS pipe buffer.
+        let (mut writer, reader) = tokio::io::duplex(4);
+        let input: Vec<u8> = (0..5000).map(|_| b'x').collect();
+
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&input).await.unwrap();
+        });
+
+        let result = forward_reader(reader, AlwaysFailWriter, false).await;
+        assert!(result.is_err(), "the write error must still be reported");
+
+        // If forward_reader stopped draining after the first write failure,
+        // the duplex's bounded buffer (capacity 4) would fill up and this
+        // would hang forever instead of completing.
+        tokio::time::timeout(std::time::Duration::from_secs(5), write_task)
+            .await
+            .expect("reader was not fully drained after the write failure")
+            .unwrap();
     }
 }
